@@ -1,6 +1,7 @@
 import json
 import time
-from datetime import datetime
+import uuid
+from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 import requests
 from fastapi import FastAPI, Depends, HTTPException
@@ -8,7 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
-from database import get_db, Player, Stat, Projection, User, League, Roster, LeagueUser, Matchup, BracketMatchup, DraftPick, PlayerValue, TeamBye, TradedPick
+from database import get_db, Player, Stat, Projection, User, League, Roster, LeagueUser, Matchup, BracketMatchup, DraftPick, PlayerValue, TeamBye, TradedPick, Trade
 from scoring import scoring_expression, NON_STAT_COLUMNS, position_week_par, replacement_starter_counts, rescaled_trade_values, is_current_season
 
 app = FastAPI()
@@ -1477,36 +1478,51 @@ def get_draft(league_id: str, db: Session = Depends(get_db)):
         for p in rows
     ]
 
+def future_pick_seasons(db, league):
+    """The upcoming draft classes whose picks are shown on roster pages and
+    can be traded - the next league.future_draft_seasons seasons
+    (commissioner-editable, see update_future_picks_settings - defaults to
+    3 for a dynasty league, 0 for redraft). Empty for a historical season:
+    only the active league in a dynasty chain has up-to-date trade data,
+    and a historical season's picks have long since been drafted."""
+    future_draft_seasons = league.future_draft_seasons if league.future_draft_seasons is not None else 3
+    if not is_current_season(db, league) or not league.season or not league.draft_rounds or future_draft_seasons <= 0:
+        return []
+    return [league.season + i for i in range(1, future_draft_seasons + 1)]
+
+def future_pick_owners(db, league, seasons, roster_ids):
+    """Current owner (a roster_id) of every (season, round, original
+    roster_id) pick in `seasons`. Sleeper's traded_picks only lists picks
+    that moved from their original owner, so every pick not in TradedPick
+    is assumed still owned by that roster itself."""
+    traded = (
+        db.query(TradedPick)
+        .filter(TradedPick.league_id == league.league_id, TradedPick.season.in_(seasons))
+        .all()
+    )
+    owner_override = {(t.season, t.round, t.roster_id): t.owner_id for t in traded}
+    return {
+        (season, rnd, original_rid): owner_override.get((season, rnd, original_rid), original_rid)
+        for season in seasons
+        for rnd in range(1, league.draft_rounds + 1)
+        for original_rid in roster_ids
+    }
+
 @app.get("/league/{league_id}/roster/{roster_id}/future-picks")
 def get_future_picks(league_id: str, roster_id: int, db: Session = Depends(get_db)):
-    """Every future draft pick `roster_id` currently owns, across the next
-    league.future_draft_seasons draft classes (commissioner-editable, see
-    update_future_picks_settings - defaults to 3 for a dynasty league, 0 for
-    redraft) - both their own picks and any they've acquired in trades.
-    Sleeper's traded_picks only lists picks that moved from their original
-    owner, so every (season, round, roster) not in TradedPick is assumed
-    still owned by that roster itself."""
+    """Every future draft pick `roster_id` currently owns (see
+    future_pick_seasons for which draft classes count) - both their own
+    picks and any they've acquired in trades."""
     league = db.query(League).filter(League.league_id == league_id).first()
     if not league:
         raise HTTPException(status_code=404, detail="League not found")
 
-    # Only the active league in a dynasty chain has up-to-date trade data -
-    # a historical season's picks have long since been drafted.
-    future_draft_seasons = league.future_draft_seasons if league.future_draft_seasons is not None else 3
-    if not is_current_season(db, league) or not league.season or not league.draft_rounds or future_draft_seasons <= 0:
+    seasons = future_pick_seasons(db, league)
+    if not seasons:
         return []
 
-    seasons = [league.season + i for i in range(1, future_draft_seasons + 1)]
-
-    traded = (
-        db.query(TradedPick)
-        .filter(TradedPick.league_id == league_id, TradedPick.season.in_(seasons))
-        .all()
-    )
-    owner_override = {(t.season, t.round, t.roster_id): t.owner_id for t in traded}
-
     rosters = db.query(Roster).filter(Roster.league_id == league_id).all()
-    roster_ids = [r.roster_id for r in rosters]
+    owners = future_pick_owners(db, league, seasons, [r.roster_id for r in rosters])
 
     users = db.query(LeagueUser).filter(LeagueUser.league_id == league_id).all()
     user_by_id = {u.user_id: u for u in users}
@@ -1516,21 +1532,300 @@ def get_future_picks(league_id: str, roster_id: int, db: Session = Depends(get_d
         u = owner_user_by_roster.get(rid)
         return (u and (u.team_name or u.display_name)) or "Unknown"
 
-    picks = []
-    for season in seasons:
-        for rnd in range(1, league.draft_rounds + 1):
-            for original_rid in roster_ids:
-                current_owner = owner_override.get((season, rnd, original_rid), original_rid)
-                if current_owner != roster_id:
-                    continue
-                picks.append({
-                    "season": season,
-                    "round": rnd,
-                    "original_team_name": None if original_rid == roster_id else team_label(original_rid),
-                })
+    picks = [
+        {
+            "season": season,
+            "round": rnd,
+            "original_roster_id": original_rid,
+            "original_team_name": None if original_rid == roster_id else team_label(original_rid),
+        }
+        for (season, rnd, original_rid), owner in owners.items()
+        if owner == roster_id
+    ]
 
     picks.sort(key=lambda p: (p["season"], p["round"]))
     return picks
+
+def trade_payload(t, season):
+    return {
+        "trade_id": t.trade_id,
+        "league_id": t.league_id,
+        "season": season,
+        "source": t.source,
+        "status": t.status,
+        "week": t.week,
+        "roster_ids": t.roster_ids or [],
+        "proposer_roster_id": t.proposer_roster_id,
+        "adds": t.adds or {},
+        "drops": t.drops or {},
+        "draft_picks": t.draft_picks or [],
+        "waiver_budget": t.waiver_budget or [],
+        "created_at": t.created_at.isoformat() if t.created_at else None,
+        "completed_at": t.completed_at.isoformat() if t.completed_at else None,
+    }
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+@app.get("/league/{league_id}/trades")
+def get_trades(league_id: str, db: Session = Depends(get_db)):
+    """Every completed trade across this league's whole dynasty history
+    (roster_id is the team identity across seasons, same as
+    get_head_to_head), plus any pending in-app offers, newest first. Team
+    names/avatars come back per season in `teams`, since a roster can
+    change hands between seasons and a 2023 trade should show who owned
+    the team in 2023 - and the players involved come back in `players`,
+    so the page needs no second lookup."""
+    chain = league_chain(db, league_id)
+    if chain is None:
+        raise HTTPException(status_code=404, detail="League not found")
+    league_ids = list(chain.keys())
+
+    trades = (
+        db.query(Trade)
+        .filter(Trade.league_id.in_(league_ids), Trade.status.in_(["pending", "complete"]))
+        .all()
+    )
+    trades.sort(key=lambda t: t.completed_at or t.created_at or _EPOCH, reverse=True)
+
+    league_users = (
+        db.query(LeagueUser, User.avatar)
+        .outerjoin(User, User.user_id == LeagueUser.user_id)
+        .filter(LeagueUser.league_id.in_(league_ids))
+        .all()
+    )
+    user_by_key = {
+        (lu.league_id, lu.user_id): {
+            "team_name": lu.team_name,
+            "display_name": lu.display_name,
+            "team_avatar": lu.team_avatar,
+            "avatar": avatar,
+        }
+        for lu, avatar in league_users
+    }
+    teams = {lid: {} for lid in league_ids}
+    for r in db.query(Roster).filter(Roster.league_id.in_(league_ids)).all():
+        teams[r.league_id][r.roster_id] = user_by_key.get((r.league_id, r.owner_id))
+
+    player_ids = {pid for t in trades for pid in [*(t.adds or {}), *(t.drops or {})]}
+    players = db.query(Player).filter(Player.player_id.in_(player_ids)).all() if player_ids else []
+
+    return {
+        "trades": [trade_payload(t, chain[t.league_id].season) for t in trades],
+        "teams": teams,
+        "players": {
+            p.player_id: {"first_name": p.first_name, "last_name": p.last_name, "position": p.position, "team": p.team}
+            for p in players
+        },
+    }
+
+class TradePick(BaseModel):
+    season: int
+    round: int
+    roster_id: int  # the pick's original owner, not whoever holds it now
+
+class TradeProposal(BaseModel):
+    user_id: str
+    partner_roster_id: int
+    send_players: list[str] = []
+    receive_players: list[str] = []
+    send_picks: list[TradePick] = []
+    receive_picks: list[TradePick] = []
+
+class TradeAction(BaseModel):
+    user_id: str
+
+def check_trade_ownership(db, league, rosters_by_id, drops, draft_picks):
+    """Raises unless every player and pick in a trade is still owned by the
+    roster sending it - checked when a trade is proposed, and again when
+    it's accepted, since either roster can change while an offer sits
+    pending (a drop, or another trade going through first)."""
+    for player_id, from_rid in drops.items():
+        roster = rosters_by_id.get(from_rid)
+        if not roster or player_id not in (roster.players or []):
+            player = db.query(Player).filter(Player.player_id == player_id).first()
+            name = player.full_name if player and player.full_name else player_id
+            raise HTTPException(status_code=400, detail=f"{name} is no longer on the roster trading them")
+
+    if draft_picks:
+        owners = future_pick_owners(db, league, future_pick_seasons(db, league), list(rosters_by_id))
+        for p in draft_picks:
+            if owners.get((p["season"], p["round"], p["roster_id"])) != p["previous_owner_id"]:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"The {p['season']} round {p['round']} pick isn't owned by the team trading it",
+                )
+
+def clear_traded_from_lineups(db, league, roster, player_ids):
+    """Takes players `roster` just traded away out of every lineup it still
+    has ahead of it - its live starters, plus any per-week lineup set from
+    the current week on (see set_slot) - so the old team isn't left
+    starting players it no longer owns. The one exception is a player who
+    already has a stat line this week: they already played for the old
+    team, so they stay in this week's lineup and their points stay where
+    they were scored."""
+    week = current_nfl_week()
+    played = {
+        pid for (pid,) in db.query(Stat.player_id).filter(
+            Stat.season == league.season,
+            Stat.week == week,
+            Stat.season_type == "regular",
+            Stat.player_id.in_(player_ids),
+        )
+    }
+
+    matchups = db.query(Matchup).filter(
+        Matchup.league_id == league.league_id, Matchup.roster_id == roster.roster_id, Matchup.week >= week
+    ).all()
+    this_week = next((m for m in matchups if m.week == week), None)
+
+    # This week's lineup falls back to the live starters when it has no row
+    # of its own (see roster_week_snapshot) - so if a player who already
+    # played is about to be cleared from the live starters below, this week
+    # needs its own row first to keep them.
+    base = json.loads(this_week.starters) if this_week and this_week.starters else list(roster.starters or [])
+    if any(s in player_ids for s in base):
+        week_starters = json.dumps([s if s not in player_ids or s in played else "0" for s in base])
+        if this_week:
+            this_week.starters = week_starters
+        elif any(s in played for s in base):
+            db.add(Matchup(league_id=league.league_id, week=week, roster_id=roster.roster_id, starters=week_starters))
+
+    for m in matchups:
+        if m.week > week and m.starters:
+            m.starters = json.dumps(["0" if s in player_ids else s for s in json.loads(m.starters)])
+
+    roster.starters = ["0" if s in player_ids else s for s in (roster.starters or [])]
+
+@app.post("/league/{league_id}/trades")
+def propose_trade(league_id: str, payload: TradeProposal, db: Session = Depends(get_db)):
+    league = db.query(League).filter(League.league_id == league_id).first()
+    if not league:
+        raise HTTPException(status_code=404, detail="League not found")
+    if not is_current_season(db, league):
+        raise HTTPException(status_code=400, detail="Trades can only be made in the league's current season")
+
+    rosters_by_id = {r.roster_id: r for r in db.query(Roster).filter(Roster.league_id == league_id).all()}
+    my_roster = next((r for r in rosters_by_id.values() if r.owner_id == payload.user_id), None)
+    if not my_roster:
+        raise HTTPException(status_code=404, detail="You don't have a roster in this league")
+    partner = rosters_by_id.get(payload.partner_roster_id)
+    if not partner or partner.roster_id == my_roster.roster_id:
+        raise HTTPException(status_code=400, detail="Pick another team to trade with")
+
+    if not (payload.send_players or payload.receive_players or payload.send_picks or payload.receive_picks):
+        raise HTTPException(status_code=400, detail="Add at least one player or pick to the trade")
+
+    me, them = my_roster.roster_id, partner.roster_id
+    adds = {pid: them for pid in payload.send_players} | {pid: me for pid in payload.receive_players}
+    drops = {pid: me for pid in payload.send_players} | {pid: them for pid in payload.receive_players}
+    draft_picks = [
+        {"season": p.season, "round": p.round, "roster_id": p.roster_id, "previous_owner_id": me, "owner_id": them}
+        for p in payload.send_picks
+    ] + [
+        {"season": p.season, "round": p.round, "roster_id": p.roster_id, "previous_owner_id": them, "owner_id": me}
+        for p in payload.receive_picks
+    ]
+    if len(adds) != len(payload.send_players) + len(payload.receive_players) or \
+            len({(p["season"], p["round"], p["roster_id"]) for p in draft_picks}) != len(draft_picks):
+        raise HTTPException(status_code=400, detail="The same player or pick is in the trade twice")
+
+    check_trade_ownership(db, league, rosters_by_id, drops, draft_picks)
+
+    trade = Trade(
+        trade_id=uuid.uuid4().hex,
+        league_id=league_id,
+        source="app",
+        status="pending",
+        roster_ids=[me, them],
+        proposer_roster_id=me,
+        adds=adds,
+        drops=drops,
+        draft_picks=draft_picks,
+        waiver_budget=[],
+        created_at=datetime.now(timezone.utc),
+    )
+    db.add(trade)
+    db.commit()
+
+    return {"trade_id": trade.trade_id, "status": trade.status}
+
+def pending_trade(db, league_id, trade_id):
+    trade = db.query(Trade).filter(Trade.league_id == league_id, Trade.trade_id == trade_id).first()
+    if not trade or trade.status != "pending":
+        raise HTTPException(status_code=404, detail="That trade offer isn't pending anymore")
+    return trade
+
+@app.post("/league/{league_id}/trades/{trade_id}/accept")
+def accept_trade(league_id: str, trade_id: str, payload: TradeAction, db: Session = Depends(get_db)):
+    """Only the team receiving an offer can accept it. Accepting re-checks
+    that every asset is still owned by the team sending it, then moves the
+    players (traded-away ones out of the old team's lineups too, see
+    clear_traded_from_lineups) and reassigns pick ownership in TradedPick,
+    the same table sync_traded_picks.py fills from Sleeper."""
+    league = db.query(League).filter(League.league_id == league_id).first()
+    if not league:
+        raise HTTPException(status_code=404, detail="League not found")
+    trade = pending_trade(db, league_id, trade_id)
+
+    rosters_by_id = {r.roster_id: r for r in db.query(Roster).filter(Roster.league_id == league_id).all()}
+    responders = [rosters_by_id.get(rid) for rid in trade.roster_ids if rid != trade.proposer_roster_id]
+    if not any(r and r.owner_id == payload.user_id for r in responders):
+        raise HTTPException(status_code=403, detail="Only the team receiving this offer can accept it")
+    if not is_current_season(db, league):
+        raise HTTPException(status_code=400, detail="Trades can only be made in the league's current season")
+
+    check_trade_ownership(db, league, rosters_by_id, trade.drops or {}, trade.draft_picks or [])
+
+    for rid in trade.roster_ids:
+        roster = rosters_by_id[rid]
+        outgoing = {pid for pid, from_rid in (trade.drops or {}).items() if from_rid == rid}
+        incoming = [pid for pid, to_rid in (trade.adds or {}).items() if to_rid == rid]
+        if outgoing:
+            clear_traded_from_lineups(db, league, roster, outgoing)
+        roster.players = [p for p in (roster.players or []) if p not in outgoing] + incoming
+
+    for p in trade.draft_picks or []:
+        row = db.query(TradedPick).filter(
+            TradedPick.league_id == league_id,
+            TradedPick.season == p["season"],
+            TradedPick.round == p["round"],
+            TradedPick.roster_id == p["roster_id"],
+        ).first()
+        # A pick going back to its original team is just default ownership
+        # again, which TradedPick represents by having no row at all.
+        if p["owner_id"] == p["roster_id"]:
+            if row:
+                db.delete(row)
+        elif row:
+            row.owner_id = p["owner_id"]
+        else:
+            db.add(TradedPick(
+                league_id=league_id, season=p["season"], round=p["round"],
+                roster_id=p["roster_id"], owner_id=p["owner_id"],
+            ))
+
+    trade.status = "complete"
+    trade.week = current_nfl_week()
+    trade.completed_at = datetime.now(timezone.utc)
+    db.commit()
+
+    return {"trade_id": trade.trade_id, "status": trade.status}
+
+@app.post("/league/{league_id}/trades/{trade_id}/decline")
+def decline_trade(league_id: str, trade_id: str, payload: TradeAction, db: Session = Depends(get_db)):
+    """Either side can back out of a pending offer - the proposer
+    cancelling it, or the team receiving it rejecting it."""
+    trade = pending_trade(db, league_id, trade_id)
+    rosters = db.query(Roster).filter(Roster.league_id == league_id, Roster.roster_id.in_(trade.roster_ids)).all()
+    my_roster = next((r for r in rosters if r.owner_id == payload.user_id), None)
+    if not my_roster:
+        raise HTTPException(status_code=403, detail="You're not part of this trade")
+
+    trade.status = "cancelled" if my_roster.roster_id == trade.proposer_roster_id else "rejected"
+    trade.completed_at = datetime.now(timezone.utc)
+    db.commit()
+
+    return {"trade_id": trade.trade_id, "status": trade.status}
 
 @app.get("/league/{league_id}/users")
 def get_users(league_id: str, db: Session = Depends(get_db)):

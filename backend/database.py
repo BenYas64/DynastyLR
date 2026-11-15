@@ -513,6 +513,32 @@ class TradedPick(Base):
     roster_id = Column(Integer, primary_key=True)  # original owner of the pick
     owner_id = Column(Integer)  # current owner (roster_id)
 
+class Trade(Base):
+    """A trade between rosters - either a completed one imported from
+    Sleeper's /league/{league_id}/transactions/{week} (see sync_trades.py,
+    keyed by Sleeper's own transaction_id), or one proposed in-app (see
+    main.py's propose_trade). Stored in Sleeper's own shape for both so they
+    render the same way: adds/drops map player_id -> the roster_id that
+    player moved to/from, draft_picks is a list of {season, round, roster_id
+    (the pick's original owner), previous_owner_id, owner_id}, and
+    waiver_budget is a list of {sender, receiver, amount} FAAB transfers
+    (Sleeper-only - the app itself doesn't track FAAB)."""
+    __tablename__ = "trades"
+    trade_id = Column(String, primary_key=True)
+    league_id = Column(String)
+    source = Column(String)  # "sleeper" or "app"
+    status = Column(String)  # "pending", "complete", "rejected" or "cancelled"
+    week = Column(Integer)
+    roster_ids = Column(JSONB)
+    proposer_roster_id = Column(Integer)
+    adds = Column(JSONB)
+    drops = Column(JSONB)
+    draft_picks = Column(JSONB)
+    waiver_budget = Column(JSONB)
+    created_at = Column(DateTime(timezone=True))
+    completed_at = Column(DateTime(timezone=True))
+    __table_args__ = (Index("ix_trades_league_id", "league_id"),)
+
 class TeamBye(Base):
     """An NFL team's single bye week for a season, from Sleeper's real
     schedule (see sync_schedule.py) - not derivable from Stat rows alone,

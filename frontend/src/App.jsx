@@ -11,6 +11,8 @@ import MyTeam from './pages/MyTeam.jsx'
 import MyMatchup from './pages/MyMatchup.jsx'
 import HeadToHead from './pages/HeadToHead.jsx'
 import Draft from './pages/Draft.jsx'
+import Trades from './pages/Trades.jsx'
+import TradeBuilder from './pages/TradeBuilder.jsx'
 import RookieDraftAnalytics from './pages/RookieDraftAnalytics.jsx'
 import Players from './pages/Players.jsx'
 import Account from './pages/Account.jsx'
@@ -49,6 +51,7 @@ function Nav() {
       <Link to="/matchup" style={{ color: '#ccc', textDecoration: 'none' }}>My Matchup</Link>
       <Link to="/head-to-head" style={{ color: '#ccc', textDecoration: 'none' }}>Head-to-Head</Link>
       <Link to="/draft" style={{ color: '#ccc', textDecoration: 'none' }}>Draft</Link>
+      <Link to="/trades" style={{ color: '#ccc', textDecoration: 'none' }}>Trades</Link>
       <Link to="/rookie-analytics" style={{ color: '#ccc', textDecoration: 'none' }}>Rookie Analytics</Link>
       <Link to="/league-settings" style={{ color: '#ccc', textDecoration: 'none' }}>League Settings</Link>
       <Link to="/my-team" style={{ color: '#ccc', textDecoration: 'none' }}>My Team</Link>
@@ -71,6 +74,8 @@ function AppRoutes() {
         <Route path="/matchup" element={<MyMatchup />} />
         <Route path="/head-to-head" element={<HeadToHead />} />
         <Route path="/draft" element={<Draft />} />
+        <Route path="/trades" element={<Trades />} />
+        <Route path="/trades/new" element={<TradeBuilder />} />
         <Route path="/rookie-analytics" element={<RookieDraftAnalytics />} />
         <Route path="/league/:leagueId/matchup/:week/:rosterId" element={<MyMatchup />} />
         <Route path="/league-settings" element={<LeagueSettings />} />

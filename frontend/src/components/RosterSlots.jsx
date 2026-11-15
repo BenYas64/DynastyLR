@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { usePlayerModal } from '../PlayerModalContext.jsx'
 import { headshotUrl, onHeadshotError } from '../playerHeadshot.js'
 import { SLOT_LABELS, slotBackground } from '../positionColors.js'
+import { pickLabel } from '../draftPicks.js'
 
 const API = 'https://api.dynastylr.site'
 
@@ -147,17 +148,6 @@ const SECTION_LABELS = {
   starter: 'Starters',
   bench: 'Bench',
   picks: 'Draft Picks',
-}
-
-function ordinal(n) {
-  const suffixes = ['th', 'st', 'nd', 'rd']
-  const v = n % 100
-  return n + (suffixes[(v - 20) % 10] || suffixes[v] || suffixes[0])
-}
-
-function pickLabel(pick) {
-  const base = `${pick.season} ${ordinal(pick.round)}`
-  return pick.original_team_name ? `${base} (${pick.original_team_name})` : base
 }
 
 const optimizeButtonStyle = {
@@ -438,7 +428,7 @@ export default function RosterSlots({
                 borderBottom: '1px solid #eee',
               }}
             >
-              <span>{pickLabel(pick)}</span>
+              <span>{pickLabel(pick.season, pick.round, pick.original_team_name)}</span>
             </div>
           ))}
         </div>

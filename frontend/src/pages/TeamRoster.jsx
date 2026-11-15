@@ -10,7 +10,7 @@ const MAX_WEEK = 18
 
 export default function TeamRoster() {
   const { leagueId, rosterId } = useParams()
-  const { user } = useAccount()
+  const { user, selectedLeagueId } = useAccount()
   const [roster, setRoster] = useState(null)
   const [owner, setOwner] = useState(null)
   const [week, setWeek] = useState(null)
@@ -102,6 +102,9 @@ export default function TeamRoster() {
         )}
         {teamName(owner)}
       </h2>
+      {user && !isOwner && leagueId === selectedLeagueId && (
+        <Link to={`/trades/new?with=${rosterId}`}>Propose a trade with this team</Link>
+      )}
       <p>Record: {roster.settings.wins}W - {roster.settings.losses}L</p>
       <p>Points For: {roster.settings.fpts}</p>
 
