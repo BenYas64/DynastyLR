@@ -350,8 +350,19 @@ class Stat(Base):
     # player_id) - that forced a full scan of this table on every cache
     # miss, which measured at over 20 minutes once this table reached
     # ~870k rows. This index lets those queries jump straight to the
-    # matching rows instead.
-    __table_args__ = (Index("ix_player_stats_season_season_type", "season", "season_type"),)
+    # matching rows instead - and week as a third column lets a one-week
+    # read (sync_stats.py's change detection on every --live poll) jump
+    # straight to that week too, rather than walking the whole season.
+    #
+    # Separately, this table is set (directly in Postgres - there's no
+    # model-level way to declare it) to re-ANALYZE after a fixed 20,000
+    # changed rows rather than the default 10% of the table: with ~85% of
+    # it being past seasons, 10% (~87k rows) is more than a whole new
+    # season ever writes, so the planner's statistics never learned the
+    # current season existed and costed every query against it as "1 row"
+    # - which is what made each per-roster points query walk all 24k rows
+    # of 2026 on every live poll. See the 2026-11-25 outage.
+    __table_args__ = (Index("ix_player_stats_season_season_type_week", "season", "season_type", "week"),)
 
 # Same columns as Stat (built from it directly so the two schemas can never
 # drift apart), but for Sleeper's projected stats rather than actual ones -
@@ -365,8 +376,9 @@ _projection_attrs = {
     "week": Column(Integer, primary_key=True),
     "season_type": Column(String, primary_key=True, default="regular"),
     # Same reasoning as Stat's index above - a season-wide aggregation here
-    # would hit the same full-scan problem as this table grows.
-    "__table_args__": (Index("ix_player_projections_season_season_type", "season", "season_type"),),
+    # would hit the same full-scan problem as this table grows, and
+    # sync_projections.py's daily change detection reads one week at a time.
+    "__table_args__": (Index("ix_player_projections_season_season_type_week", "season", "season_type", "week"),),
 }
 for _col in Stat.__table__.columns:
     if _col.name not in _PROJECTION_KEY_COLUMNS:

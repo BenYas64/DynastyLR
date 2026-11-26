@@ -208,13 +208,30 @@ def recompute_matchup_points(db, league, week):
         for m in db.query(Matchup).filter(Matchup.league_id == league.league_id, Matchup.week == week).all()
     }
 
+    # One stats query for every starter in the league, summed per roster
+    # here, rather than expected_points_from_stats once per roster - this
+    # runs on every --live poll (up to once a minute on Sundays), so
+    # 12-18 queries per league per poll added up to most of what a poll
+    # cost the database.
+    starters_by_roster = {r.roster_id: set(_week_starters(r, matchups.get(r.roster_id))) for r in rosters}
+    all_starters = set().union(*starters_by_roster.values())
+    player_points = dict(
+        db.query(Stat.player_id, scoring_expression(league)).filter(
+            Stat.season == league.season, Stat.week == week, Stat.season_type == "regular",
+            Stat.player_id.in_(all_starters),
+        ).all()
+    ) if all_starters else {}
+
     for roster in rosters:
         matchup = matchups.get(roster.roster_id)
-        starter_ids = _week_starters(roster, matchup)
-        points = expected_points_from_stats(db, league, week, starter_ids)
+        points = sum(player_points.get(pid) or 0.0 for pid in starters_by_roster[roster.roster_id])
 
+        # Only write a score that actually moved - most rosters' scores don't
+        # change between two polls a minute apart, and rewriting them anyway
+        # is a new row version (and WAL) every time for nothing.
         if matchup:
-            matchup.points = points
+            if matchup.points is None or abs(matchup.points - points) > 1e-9:
+                matchup.points = points
         else:
             db.add(Matchup(league_id=league.league_id, week=week, roster_id=roster.roster_id, points=points))
 

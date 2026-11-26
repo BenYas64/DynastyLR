@@ -96,6 +96,8 @@ def current_week():
     return state.get("week") or 1 if state.get("season_type") == "regular" else 1
 
 def sync_stats(start_season=CURRENT_SEASON, end_season=CURRENT_SEASON, season_type="regular", weeks=None, skip_unchanged=False):
+    """Returns how many stat rows were actually written (after
+    skip_unchanged), so --live can tell a poll where nothing moved."""
     db = SessionLocal()
     total = 0
     total_skipped = 0
@@ -174,6 +176,7 @@ def sync_stats(start_season=CURRENT_SEASON, end_season=CURRENT_SEASON, season_ty
         print(f"Error: {type(e).__name__}: {reason}")
     finally:
         db.close()
+    return total
 
 def _recompute_current_leagues(week, finalize=False):
     """After stats for `week` have been written, recompute that week's
@@ -202,8 +205,11 @@ if __name__ == "__main__":
         # over. Wants current_week() itself (the week actually being played
         # right now), not week - 1 like --previous-week below.
         wk = current_week()
-        sync_stats(weeks=[wk], skip_unchanged=True)
-        _recompute_current_leagues(wk)
+        # A poll where no stat row moved (before kickoff, halftime, between
+        # windows, every poll after the last game ends) can't change any
+        # matchup score either, so there's nothing to recompute.
+        if sync_stats(weeks=[wk], skip_unchanged=True) > 0:
+            _recompute_current_leagues(wk)
     elif "--previous-week" in sys.argv:
         # Scheduled Wednesday 8am - by then the NFL has published official
         # stat corrections for the week that wrapped up Monday night, which
